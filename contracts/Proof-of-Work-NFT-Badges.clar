@@ -61,6 +61,18 @@
     }
 )
 
+(define-map leaderboard-entries
+    principal
+    {
+        reputation-score: uint,
+        total-badges: uint,
+        last-updated: uint,
+        rank-position: uint,
+    }
+)
+
+(define-data-var leaderboard-size uint u0)
+
 (define-constant ERR_NOT_AUTHORIZED (err u401))
 (define-constant ERR_BADGE_NOT_FOUND (err u404))
 (define-constant ERR_ALREADY_EXISTS (err u409))
@@ -114,6 +126,23 @@
     )
 )
 
+(define-read-only (get-leaderboard-entry (freelancer principal))
+    (map-get? leaderboard-entries freelancer)
+)
+
+(define-read-only (get-leaderboard-size)
+    (var-get leaderboard-size)
+)
+
+(define-read-only (get-top-freelancers (limit uint))
+    (let ((total-size (var-get leaderboard-size)))
+        (if (> limit total-size)
+            total-size
+            limit
+        )
+    )
+)
+
 (define-public (register-freelancer (skills (list 10 (string-ascii 50))))
     (let ((current-block stacks-block-height))
         (asserts! (is-none (get-freelancer-profile tx-sender)) ERR_ALREADY_EXISTS)
@@ -124,6 +153,7 @@
             join-date: current-block,
             verified: false,
         })
+        (update-leaderboard tx-sender u0 u50)
         (ok true)
     )
 )
@@ -266,6 +296,9 @@
                 ),
             })
         )
+        (update-leaderboard freelancer (+ (get total-badges profile) u1)
+            (+ (get reputation-score profile) (get difficulty-level badge-data))
+        )
         true
     )
 )
@@ -377,6 +410,61 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_NOT_AUTHORIZED)
         (var-set contract-owner new-owner)
+        (ok true)
+    )
+)
+
+(define-private (update-leaderboard
+        (freelancer principal)
+        (total-badges uint)
+        (reputation-score uint)
+    )
+    (let (
+            (existing-entry (get-leaderboard-entry freelancer))
+            (current-size (var-get leaderboard-size))
+        )
+        (match existing-entry
+            entry (map-set leaderboard-entries freelancer {
+                reputation-score: reputation-score,
+                total-badges: total-badges,
+                last-updated: stacks-block-height,
+                rank-position: (calculate-rank reputation-score),
+            })
+            (begin
+                (map-set leaderboard-entries freelancer {
+                    reputation-score: reputation-score,
+                    total-badges: total-badges,
+                    last-updated: stacks-block-height,
+                    rank-position: (calculate-rank reputation-score),
+                })
+                (var-set leaderboard-size (+ current-size u1))
+            )
+        )
+        true
+    )
+)
+
+(define-private (calculate-rank (reputation-score uint))
+    (let ((base-rank (/ reputation-score u10)))
+        (if (> base-rank u100)
+            u100
+            (+ base-rank u1)
+        )
+    )
+)
+
+(define-public (get-freelancer-rank (freelancer principal))
+    (match (get-leaderboard-entry freelancer)
+        entry (ok (get rank-position entry))
+        ERR_BADGE_NOT_FOUND
+    )
+)
+
+(define-public (update-freelancer-leaderboard (freelancer principal))
+    (let ((profile (unwrap! (get-freelancer-profile freelancer) ERR_BADGE_NOT_FOUND)))
+        (update-leaderboard freelancer (get total-badges profile)
+            (get reputation-score profile)
+        )
         (ok true)
     )
 )
