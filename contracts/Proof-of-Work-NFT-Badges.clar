@@ -61,6 +61,31 @@
     }
 )
 
+(define-map project-milestones
+    {
+        project-id: uint,
+        milestone-id: uint,
+    }
+    {
+        title: (string-ascii 100),
+        description: (string-ascii 300),
+        payment-amount: uint,
+        deadline: uint,
+        status: (string-ascii 20),
+        completion-date: uint,
+        deliverable-hash: (string-ascii 64),
+    }
+)
+
+(define-map project-milestone-counts
+    uint
+    {
+        total-milestones: uint,
+        completed-milestones: uint,
+        next-milestone-id: uint,
+    }
+)
+
 (define-map leaderboard-entries
     principal
     {
@@ -79,6 +104,8 @@
 (define-constant ERR_INVALID_INPUT (err u400))
 (define-constant ERR_NOT_VERIFIED (err u403))
 (define-constant ERR_ALREADY_APPROVED (err u410))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u411))
+(define-constant ERR_MILESTONE_COMPLETED (err u412))
 
 (define-read-only (get-badge-metadata (badge-id uint))
     (map-get? badge-metadata badge-id)
@@ -140,6 +167,41 @@
             total-size
             limit
         )
+    )
+)
+
+(define-read-only (get-project-milestone
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (map-get? project-milestones {
+        project-id: project-id,
+        milestone-id: milestone-id,
+    })
+)
+
+(define-read-only (get-project-milestone-count (project-id uint))
+    (map-get? project-milestone-counts project-id)
+)
+
+(define-read-only (get-project-progress (project-id uint))
+    (match (get-project-milestone-count project-id)
+        counts
+        {
+            total: (get total-milestones counts),
+            completed: (get completed-milestones counts),
+            progress-percentage: (if (> (get total-milestones counts) u0)
+                (/ (* (get completed-milestones counts) u100)
+                    (get total-milestones counts)
+                )
+                u0
+            ),
+        }
+        {
+            total: u0,
+            completed: u0,
+            progress-percentage: u0,
+        }
     )
 )
 
@@ -206,6 +268,11 @@
         })
 
         (var-set next-badge-id (+ current-badge-id u1))
+        (map-set project-milestone-counts current-badge-id {
+            total-milestones: u0,
+            completed-milestones: u0,
+            next-milestone-id: u1,
+        })
         (ok current-badge-id)
     )
 )
@@ -232,6 +299,141 @@
 
         (map-set badge-metadata badge-id
             (merge badge-data { verification-status: "submitted" })
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (create-milestone
+        (project-id uint)
+        (title (string-ascii 100))
+        (description (string-ascii 300))
+        (payment-amount uint)
+        (deadline uint)
+    )
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (milestone-counts (unwrap! (get-project-milestone-count project-id) ERR_BADGE_NOT_FOUND))
+            (current-milestone-id (get next-milestone-id milestone-counts))
+        )
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (> (len title) u0) ERR_INVALID_INPUT)
+        (asserts! (> payment-amount u0) ERR_INVALID_INPUT)
+        (asserts! (> deadline stacks-block-height) ERR_INVALID_INPUT)
+
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: current-milestone-id,
+        } {
+            title: title,
+            description: description,
+            payment-amount: payment-amount,
+            deadline: deadline,
+            status: "pending",
+            completion-date: u0,
+            deliverable-hash: "",
+        })
+
+        (map-set project-milestone-counts project-id {
+            total-milestones: (+ (get total-milestones milestone-counts) u1),
+            completed-milestones: (get completed-milestones milestone-counts),
+            next-milestone-id: (+ current-milestone-id u1),
+        })
+
+        (ok current-milestone-id)
+    )
+)
+
+(define-public (submit-milestone
+        (project-id uint)
+        (milestone-id uint)
+        (deliverable-hash (string-ascii 64))
+    )
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (milestone-data (unwrap! (get-project-milestone project-id milestone-id)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get freelancer badge-data))
+            ERR_NOT_AUTHORIZED
+        )
+        (asserts! (is-eq (get status milestone-data) "pending")
+            ERR_ALREADY_APPROVED
+        )
+        (asserts! (> (len deliverable-hash) u0) ERR_INVALID_INPUT)
+
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        }
+            (merge milestone-data {
+                status: "submitted",
+                deliverable-hash: deliverable-hash,
+            })
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (approve-milestone
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (milestone-data (unwrap! (get-project-milestone project-id milestone-id)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+            (milestone-counts (unwrap! (get-project-milestone-count project-id) ERR_BADGE_NOT_FOUND))
+        )
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (is-eq (get status milestone-data) "submitted")
+            ERR_INVALID_INPUT
+        )
+
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        }
+            (merge milestone-data {
+                status: "completed",
+                completion-date: stacks-block-height,
+            })
+        )
+
+        (map-set project-milestone-counts project-id {
+            total-milestones: (get total-milestones milestone-counts),
+            completed-milestones: (+ (get completed-milestones milestone-counts) u1),
+            next-milestone-id: (get next-milestone-id milestone-counts),
+        })
+
+        (ok true)
+    )
+)
+
+(define-public (reject-milestone
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (milestone-data (unwrap! (get-project-milestone project-id milestone-id)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (is-eq (get status milestone-data) "submitted")
+            ERR_INVALID_INPUT
+        )
+
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        }
+            (merge milestone-data { status: "rejected" })
         )
 
         (ok true)
