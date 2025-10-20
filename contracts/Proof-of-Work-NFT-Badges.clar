@@ -98,6 +98,46 @@
 
 (define-data-var leaderboard-size uint u0)
 
+;; =============================================================================
+;; CONTRACT EXPIRATION AND AUTO-RENEWAL SYSTEM DATA STRUCTURES
+;; =============================================================================
+
+;; Contract Expiration Tracking
+(define-map contract-expirations
+    uint
+    {
+        expiration-date: uint,
+        is-active: bool,
+        last-renewed: uint,
+        renewal-count: uint,
+    }
+)
+
+;; Auto-Renewal Settings
+(define-map renewal-settings
+    uint
+    {
+        auto-renewal-enabled: bool,
+        renewal-interval: uint,
+        max-renewals: uint,
+        owner: principal,
+    }
+)
+
+;; Expired Contracts Archive
+(define-map expired-contracts
+    { project-id: uint, archive-id: uint }
+    {
+        expired-at: uint,
+        archived-at: uint,
+        final-status: (string-ascii 50),
+        total-renewals: uint,
+    }
+)
+
+;; Archive counter for expired contracts
+(define-data-var next-archive-id uint u1)
+
 (define-constant ERR_NOT_AUTHORIZED (err u401))
 (define-constant ERR_BADGE_NOT_FOUND (err u404))
 (define-constant ERR_ALREADY_EXISTS (err u409))
@@ -106,6 +146,13 @@
 (define-constant ERR_ALREADY_APPROVED (err u410))
 (define-constant ERR_MILESTONE_NOT_FOUND (err u411))
 (define-constant ERR_MILESTONE_COMPLETED (err u412))
+
+;; New error constants for expiration/renewal system
+(define-constant ERR_PROJECT_EXPIRED (err u413))
+(define-constant ERR_INVALID_EXPIRATION_DATE (err u414))
+(define-constant ERR_RENEWAL_DISABLED (err u415))
+(define-constant ERR_NOT_PROJECT_OWNER (err u416))
+(define-constant ERR_ALREADY_EXPIRED (err u417))
 
 (define-read-only (get-badge-metadata (badge-id uint))
     (map-get? badge-metadata badge-id)
@@ -202,6 +249,53 @@
             completed: u0,
             progress-percentage: u0,
         }
+    )
+)
+
+;; =============================================================================
+;; CONTRACT EXPIRATION AND AUTO-RENEWAL READ-ONLY FUNCTIONS
+;; =============================================================================
+
+;; Get project expiration status
+(define-read-only (get-project-expiration-status (project-id uint))
+    (match (map-get? contract-expirations project-id)
+        expiration-data
+        {
+            expiration-date: (get expiration-date expiration-data),
+            is-active: (get is-active expiration-data),
+            is-expired: (> stacks-block-height (get expiration-date expiration-data)),
+            last-renewed: (get last-renewed expiration-data),
+            renewal-count: (get renewal-count expiration-data),
+        }
+        {
+            expiration-date: u0,
+            is-active: false,
+            is-expired: false,
+            last-renewed: u0,
+            renewal-count: u0,
+        }
+    )
+)
+
+;; Get renewal settings for project
+(define-read-only (get-renewal-settings (project-id uint))
+    (map-get? renewal-settings project-id)
+)
+
+;; Get expired contract archive data
+(define-read-only (get-expired-contract-archive (project-id uint) (archive-id uint))
+    (map-get? expired-contracts { project-id: project-id, archive-id: archive-id })
+)
+
+;; Check if project is expired
+(define-read-only (is-project-expired (project-id uint))
+    (match (map-get? contract-expirations project-id)
+        expiration-data
+        (and 
+            (get is-active expiration-data)
+            (> stacks-block-height (get expiration-date expiration-data))
+        )
+        false
     )
 )
 
@@ -668,5 +762,148 @@
             (get reputation-score profile)
         )
         (ok true)
+    )
+)
+
+;; =============================================================================
+;; CONTRACT EXPIRATION AND AUTO-RENEWAL PUBLIC FUNCTIONS
+;; =============================================================================
+
+;; Set expiration date for project
+(define-public (set-project-expiration (project-id uint) (expiration-date uint))
+    (let ((badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND)))
+        ;; Validate caller is client (project owner)
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_PROJECT_OWNER)
+        ;; Validate expiration date is in the future
+        (asserts! (> expiration-date stacks-block-height) ERR_INVALID_EXPIRATION_DATE)
+        
+        (map-set contract-expirations project-id {
+            expiration-date: expiration-date,
+            is-active: true,
+            last-renewed: stacks-block-height,
+            renewal-count: u0,
+        })
+        
+        (ok true)
+    )
+)
+
+;; Enable auto-renewal for project
+(define-public (enable-auto-renewal 
+        (project-id uint) 
+        (renewal-interval uint) 
+        (max-renewals uint)
+    )
+    (let ((badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND)))
+        ;; Validate caller is client (project owner)
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_PROJECT_OWNER)
+        ;; Validate renewal interval is reasonable (at least 144 blocks = ~1 day)
+        (asserts! (>= renewal-interval u144) ERR_INVALID_INPUT)
+        ;; Validate max renewals is reasonable
+        (asserts! (<= max-renewals u100) ERR_INVALID_INPUT)
+        
+        (map-set renewal-settings project-id {
+            auto-renewal-enabled: true,
+            renewal-interval: renewal-interval,
+            max-renewals: max-renewals,
+            owner: tx-sender,
+        })
+        
+        (ok true)
+    )
+)
+
+;; Disable auto-renewal for project
+(define-public (disable-auto-renewal (project-id uint))
+    (let ((badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND)))
+        ;; Validate caller is client (project owner)
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_PROJECT_OWNER)
+        
+        (match (map-get? renewal-settings project-id)
+            settings
+            (map-set renewal-settings project-id
+                (merge settings { auto-renewal-enabled: false })
+            )
+            false ;; No settings exist, nothing to disable
+        )
+        
+        (ok true)
+    )
+)
+
+;; Manually renew expired project
+(define-public (renew-expired-project (project-id uint))
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (expiration-data (unwrap! (map-get? contract-expirations project-id) ERR_BADGE_NOT_FOUND))
+            (renewal-settings-data (map-get? renewal-settings project-id))
+        )
+        ;; Validate caller is client (project owner)
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_PROJECT_OWNER)
+        ;; Validate project is expired
+        (asserts! (> stacks-block-height (get expiration-date expiration-data)) ERR_INVALID_INPUT)
+        ;; Validate project is still active
+        (asserts! (get is-active expiration-data) ERR_ALREADY_EXPIRED)
+        
+        ;; Check renewal limits if auto-renewal is configured
+        (match renewal-settings-data
+            settings
+            (begin
+                (asserts! (< (get renewal-count expiration-data) (get max-renewals settings)) 
+                    ERR_RENEWAL_DISABLED)
+                (map-set contract-expirations project-id {
+                    expiration-date: (+ stacks-block-height (get renewal-interval settings)),
+                    is-active: true,
+                    last-renewed: stacks-block-height,
+                    renewal-count: (+ (get renewal-count expiration-data) u1),
+                })
+            )
+            ;; No auto-renewal settings, use default 30-day renewal (4320 blocks)
+            (map-set contract-expirations project-id {
+                expiration-date: (+ stacks-block-height u4320),
+                is-active: true,
+                last-renewed: stacks-block-height,
+                renewal-count: (+ (get renewal-count expiration-data) u1),
+            })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Cleanup expired contracts (archive and deactivate)
+(define-public (cleanup-expired-contracts (project-id uint))
+    (let (
+            (badge-data (unwrap! (get-badge-metadata project-id) ERR_BADGE_NOT_FOUND))
+            (expiration-data (unwrap! (map-get? contract-expirations project-id) ERR_BADGE_NOT_FOUND))
+            (current-archive-id (var-get next-archive-id))
+        )
+        ;; Validate caller is client (project owner)
+        (asserts! (is-eq tx-sender (get client badge-data)) ERR_NOT_PROJECT_OWNER)
+        ;; Validate project is expired
+        (asserts! (> stacks-block-height (get expiration-date expiration-data)) ERR_INVALID_INPUT)
+        ;; Validate project is still active
+        (asserts! (get is-active expiration-data) ERR_ALREADY_EXPIRED)
+        
+        ;; Archive the expired contract
+        (map-set expired-contracts 
+            { project-id: project-id, archive-id: current-archive-id }
+            {
+                expired-at: (get expiration-date expiration-data),
+                archived-at: stacks-block-height,
+                final-status: (get verification-status badge-data),
+                total-renewals: (get renewal-count expiration-data),
+            }
+        )
+        
+        ;; Deactivate the contract expiration
+        (map-set contract-expirations project-id
+            (merge expiration-data { is-active: false })
+        )
+        
+        ;; Increment archive counter
+        (var-set next-archive-id (+ current-archive-id u1))
+        
+        (ok current-archive-id)
     )
 )
